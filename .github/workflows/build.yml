@@ -1,0 +1,1503 @@
+name: Build APK
+
+# Этот один файл содержит весь проект LiteStream: при запуске он сам создаёт исходники и собирает APK.
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Создать исходники проекта
+        run: |
+          cat > '.gitignore' <<'LITE_EOF'
+          .gradle/
+          build/
+          local.properties
+          *.iml
+          .idea/
+          LITE_EOF
+          cat > 'README.md' <<'LITE_EOF'
+          # LiteStream
+
+          Лёгкий стример экрана Android → RTMP (Twitch, YouTube и др.) для слабых телефонов.
+
+          - Захват экрана через MediaProjection → аппаратный H.264 (RootEncoder)
+          - Свой микшер звука: **микрофон + музыка из файлов** в одном потоке, без динамика
+          - Музыка приглушается, когда ты говоришь; управление музыкой из шторки уведомлений
+          - PNGtuber: картинка поверх экрана, реагирует на голос
+          - Адаптивный битрейт: при плохой сети сам снижает качество
+
+          Сборка: GitHub Actions (`.github/workflows/build.yml`), готовый APK появляется в разделе Releases.
+          LITE_EOF
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'LITE_EOF'
+          import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.litestream"
+              compileSdk = 36
+
+              defaultConfig {
+                  applicationId = "com.litestream"
+                  minSdk = 21
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+                  multiDexEnabled = true
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      // Подписываем отладочным ключом, чтобы APK можно было сразу установить
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+
+              lint {
+                  abortOnError = false
+                  checkReleaseBuilds = false
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+
+          kotlin {
+              compilerOptions {
+                  jvmTarget.set(JvmTarget.JVM_17)
+              }
+          }
+
+          dependencies {
+              implementation("com.github.pedroSG94.RootEncoder:library:2.8.2")
+          }
+          LITE_EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'LITE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="LiteStream"
+                  android:theme="@android:style/Theme.DeviceDefault">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".StreamService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone" />
+              </application>
+          </manifest>
+          LITE_EOF
+          mkdir -p 'app/src/main/java/com/litestream'
+          cat > 'app/src/main/java/com/litestream/Live.kt' <<'LITE_EOF'
+          package com.litestream
+
+          /**
+           * Общее живое состояние между экраном, сервисом, микшером и PNGtuber-оверлеем.
+           * Все поля @Volatile: их читают и пишут из разных потоков.
+           */
+          object Live {
+              @Volatile var musicVolume = 0.35f      // 0..1
+              @Volatile var micVolume = 1.0f         // 0..2
+              @Volatile var micMuted = false
+              @Volatile var musicPaused = false
+              @Volatile var duckEnabled = true       // приглушать музыку, когда говоришь
+              @Volatile var skipRequested = false    // следующий трек
+
+              @Volatile var micLevel = 0f            // RMS микрофона 0..1 (для PNGtuber и приглушения)
+
+              @Volatile var active = false           // сервис работает (подготовка/эфир)
+              @Volatile var streaming = false        // соединение с сервером установлено
+              @Volatile var status = "Готов"
+              @Volatile var kbps = 0L
+
+              @Volatile var statusListener: ((String) -> Unit)? = null
+
+              fun say(s: String) {
+                  status = s
+                  statusListener?.invoke(s)
+              }
+          }
+          LITE_EOF
+          mkdir -p 'app/src/main/java/com/litestream'
+          cat > 'app/src/main/java/com/litestream/MainActivity.kt' <<'LITE_EOF'
+          package com.litestream
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Typeface
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.View
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Spinner
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          /** Один экран настроек: куда стримить, качество, музыка, PNGtuber. Всё строится кодом, без XML. */
+          class MainActivity : Activity() {
+
+              private companion object {
+                  const val REQ_CAPTURE = 1
+                  const val REQ_MUSIC = 2
+                  const val REQ_IMG_IDLE = 3
+                  const val REQ_IMG_TALK = 4
+                  const val REQ_PERM = 5
+                  const val REQ_OVERLAY = 6
+              }
+
+              private lateinit var prefs: Prefs
+              private lateinit var statusView: TextView
+              private lateinit var startBtn: Button
+              private lateinit var musicInfo: TextView
+              private lateinit var imgInfo: TextView
+              private lateinit var urlField: EditText
+              private lateinit var keyField: EditText
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = Prefs(this)
+                  Live.musicVolume = prefs.musicVol / 100f
+                  Live.micVolume = prefs.micVol / 100f
+                  Live.duckEnabled = prefs.duck
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(12), dp(16), dp(32))
+                  }
+                  setContentView(ScrollView(this).apply { addView(root) })
+
+                  // --- статус и главная кнопка
+                  statusView = TextView(this).apply { textSize = 16f; text = Live.status }
+                  startBtn = Button(this).apply { setOnClickListener { onStartClicked() } }
+                  root.addView(statusView)
+                  root.addView(startBtn)
+
+                  // --- куда стримить
+                  root.addView(title("Куда стримить"))
+                  urlField = EditText(this).apply {
+                      hint = "RTMP-адрес, напр. rtmp://live.twitch.tv/app"
+                      setText(prefs.url)
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                      setSingleLine()
+                  }
+                  keyField = EditText(this).apply {
+                      hint = "Ключ трансляции (скрыт)"
+                      setText(prefs.key)
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      setSingleLine()
+                  }
+                  root.addView(urlField)
+                  root.addView(keyField)
+
+                  // --- качество
+                  root.addView(title("Качество"))
+                  val presetSpinner = Spinner(this).apply {
+                      adapter = ArrayAdapter(
+                          this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                          StreamService.PRESETS.map { it.name }
+                      )
+                      setSelection(prefs.preset.coerceIn(0, StreamService.PRESETS.lastIndex))
+                      onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                          override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { prefs.preset = pos }
+                          override fun onNothingSelected(p: AdapterView<*>?) {}
+                      }
+                  }
+                  root.addView(presetSpinner)
+                  root.addView(Switch(this).apply {
+                      text = "Горизонтальный экран (игры). Выкл. = вертикальный"
+                      isChecked = prefs.landscape
+                      setOnCheckedChangeListener { _, c -> prefs.landscape = c }
+                  })
+
+                  // --- звук и музыка
+                  root.addView(title("Звук и музыка"))
+                  root.addView(Button(this).apply {
+                      text = "Выбрать музыку (mp3 и др.)"
+                      setOnClickListener {
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                              type = "audio/*"
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                          }
+                          startActivityForResult(i, REQ_MUSIC)
+                      }
+                  })
+                  musicInfo = TextView(this)
+                  root.addView(musicInfo)
+                  root.addView(Switch(this).apply {
+                      text = "Перемешивать треки"
+                      isChecked = prefs.shuffle
+                      setOnCheckedChangeListener { _, c -> prefs.shuffle = c }
+                  })
+                  root.addView(Switch(this).apply {
+                      text = "Приглушать музыку, когда я говорю"
+                      isChecked = prefs.duck
+                      setOnCheckedChangeListener { _, c -> prefs.duck = c; Live.duckEnabled = c }
+                  })
+                  addSeek(root, "Громкость музыки", 100, prefs.musicVol, { "$it%" }) {
+                      prefs.musicVol = it; Live.musicVolume = it / 100f
+                  }
+                  addSeek(root, "Громкость микрофона", 200, prefs.micVol, { "$it%" }) {
+                      prefs.micVol = it; Live.micVolume = it / 100f
+                  }
+                  root.addView(hint("Во время стрима музыкой можно управлять из шторки уведомлений: пауза, следующий трек, стоп."))
+
+                  // --- PNGtuber
+                  root.addView(title("PNGtuber"))
+                  root.addView(Switch(this).apply {
+                      text = "Показывать PNGtuber (реагирует на голос)"
+                      isChecked = prefs.pngEnabled
+                      setOnCheckedChangeListener { _, c -> prefs.pngEnabled = c }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Картинка: молчу"
+                      setOnClickListener { pickImage(REQ_IMG_IDLE) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Картинка: говорю"
+                      setOnClickListener { pickImage(REQ_IMG_TALK) }
+                  })
+                  imgInfo = TextView(this)
+                  root.addView(imgInfo)
+                  addSeek(root, "Размер", 320, prefs.pngSize - 80, { "${it + 80} dp" }) { prefs.pngSize = it + 80 }
+                  addSeek(root, "Чувствительность к голосу", 100, prefs.pngSens, { "$it" }) { prefs.pngSens = it }
+                  root.addView(hint("Картинку можно перетаскивать пальцем прямо на экране во время стрима. Если не выбрать свои картинки, будет смайлик."))
+
+                  Live.statusListener = { s -> runOnUiThread { statusView.text = s; refreshUi() } }
+                  refreshUi()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  statusView.text = Live.status
+                  refreshUi()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  saveFields()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  Live.statusListener = null
+              }
+
+              // ---------------------------------------------------------------- UI-помощники
+
+              private fun title(t: String) = TextView(this).apply {
+                  text = t
+                  textSize = 18f
+                  setTypeface(null, Typeface.BOLD)
+                  setPadding(0, dp(20), 0, dp(6))
+              }
+
+              private fun hint(t: String) = TextView(this).apply {
+                  text = t
+                  textSize = 13f
+                  alpha = 0.7f
+                  setPadding(0, dp(4), 0, dp(4))
+              }
+
+              private fun addSeek(parent: LinearLayout, label: String, max: Int, value: Int,
+                                  fmt: (Int) -> String, onChange: (Int) -> Unit) {
+                  val tv = TextView(this).apply { text = "$label: ${fmt(value)}" }
+                  val sb = SeekBar(this).apply {
+                      this.max = max
+                      progress = value
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                              tv.text = "$label: ${fmt(p)}"
+                              onChange(p)
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  }
+                  parent.addView(tv)
+                  parent.addView(sb)
+              }
+
+              private fun refreshUi() {
+                  startBtn.text = if (Live.active) "■ Остановить стрим" else "● Начать стрим"
+                  val n = prefs.music.size
+                  musicInfo.text = if (n == 0) "Музыка не выбрана (будет только микрофон)" else "Выбрано треков: $n"
+                  val a = if (prefs.pngIdle.isBlank()) "смайлик" else "своя"
+                  val b = if (prefs.pngTalk.isBlank()) "смайлик" else "своя"
+                  imgInfo.text = "Картинки: молчу = $a, говорю = $b"
+              }
+
+              private fun saveFields() {
+                  prefs.url = urlField.text.toString()
+                  prefs.key = keyField.text.toString()
+              }
+
+              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+
+              private fun pickImage(req: Int) {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      type = "image/*"
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                  }
+                  startActivityForResult(i, req)
+              }
+
+              // ---------------------------------------------------------------- запуск / остановка
+
+              private fun onStartClicked() {
+                  if (Live.active) {
+                      startService(Intent(this, StreamService::class.java).setAction(StreamService.ACTION_STOP))
+                      return
+                  }
+                  saveFields()
+                  if (prefs.url.isBlank() || prefs.key.isBlank()) {
+                      toast("Заполни адрес и ключ трансляции")
+                      return
+                  }
+                  if (Build.VERSION.SDK_INT >= 23 &&
+                      checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERM)
+                      return
+                  }
+                  if (prefs.pngEnabled && Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                      toast("Разреши показ поверх других окон для LiteStream и вернись назад")
+                      startActivityForResult(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+                          REQ_OVERLAY
+                      )
+                      return
+                  }
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == REQ_PERM) {
+                      if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) onStartClicked()
+                      else toast("Без доступа к микрофону голос в стрим не попадёт")
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  when (requestCode) {
+                      REQ_CAPTURE -> {
+                          if (resultCode == RESULT_OK && data != null) {
+                              val i = Intent(this, StreamService::class.java)
+                                  .setAction(StreamService.ACTION_START)
+                                  .putExtra("code", resultCode)
+                                  .putExtra("data", data)
+                              if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                              moveTaskToBack(true)   // сразу к игре
+                          } else {
+                              toast("Захват экрана не разрешён")
+                          }
+                      }
+                      REQ_OVERLAY -> {
+                          if (Build.VERSION.SDK_INT >= 23 && Settings.canDrawOverlays(this)) onStartClicked()
+                          else toast("Без этого разрешения PNGtuber не покажется")
+                      }
+                      REQ_MUSIC -> {
+                          if (resultCode != RESULT_OK || data == null) return
+                          val uris = mutableListOf<Uri>()
+                          data.clipData?.let { for (i in 0 until it.itemCount) uris.add(it.getItemAt(i).uri) }
+                          data.data?.let { uris.add(it) }
+                          uris.forEach { persist(it) }
+                          prefs.music = uris.map { it.toString() }.distinct()
+                          refreshUi()
+                      }
+                      REQ_IMG_IDLE, REQ_IMG_TALK -> {
+                          if (resultCode != RESULT_OK) return
+                          val uri = data?.data ?: return
+                          persist(uri)
+                          if (requestCode == REQ_IMG_IDLE) prefs.pngIdle = uri.toString() else prefs.pngTalk = uri.toString()
+                          refreshUi()
+                      }
+                  }
+              }
+
+              private fun persist(uri: Uri) {
+                  try {
+                      contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  } catch (_: Exception) {
+                  }
+              }
+          }
+          LITE_EOF
+          mkdir -p 'app/src/main/java/com/litestream'
+          cat > 'app/src/main/java/com/litestream/MixerAudioSource.kt' <<'LITE_EOF'
+          package com.litestream
+
+          import android.content.Context
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.net.Uri
+          import android.util.Log
+          import com.pedro.common.TimeUtils
+          import com.pedro.encoder.Frame
+          import com.pedro.encoder.audio.AudioEncoder
+          import com.pedro.encoder.input.audio.GetMicrophoneData
+          import com.pedro.encoder.input.sources.audio.AudioSource
+          import kotlin.math.max
+          import kotlin.math.sqrt
+
+          /**
+           * Свой источник звука для RootEncoder: микрофон + музыка из файлов, смешанные в одном потоке.
+           * Музыка не проходит через динамик и микрофон, а идёт прямо в AAC-энкодер.
+           * Заодно считает громкость микрофона (Live.micLevel) для PNGtuber и приглушения музыки.
+           */
+          class MixerAudioSource(private val context: Context) : AudioSource() {
+
+              private val tag = "MixerAudioSource"
+
+              var musicUris: List<Uri> = emptyList()
+              var shuffle = false
+
+              @Volatile private var running = false
+              private var thread: Thread? = null
+              private var music: MusicPlayer? = null
+
+              override fun create(sampleRate: Int, isStereo: Boolean, echoCanceler: Boolean, noiseSuppressor: Boolean): Boolean = true
+
+              override fun start(getMicrophoneData: GetMicrophoneData) {
+                  this.getMicrophoneData = getMicrophoneData
+                  if (running) return
+                  running = true
+                  thread = Thread({ runLoop(getMicrophoneData) }, "audio-mixer").also {
+                      it.priority = Thread.MAX_PRIORITY
+                      it.start()
+                  }
+              }
+
+              override fun stop() {
+                  running = false
+                  try { thread?.join(1000) } catch (_: InterruptedException) {}
+                  thread = null
+                  music?.stop()
+                  music = null
+                  getMicrophoneData = null
+                  Live.micLevel = 0f
+              }
+
+              override fun isRunning(): Boolean = running
+
+              override fun release() {}
+
+              private fun runLoop(out: GetMicrophoneData) {
+                  val rate = sampleRate
+                  val channels = if (isStereo) 2 else 1
+                  val frames = AudioEncoder.inputSize / 2 / channels   // 8192 байт на чанк
+                  val micBuf = ShortArray(frames)
+                  val musBuf = ShortArray(frames * 2)
+                  val chunkMs = max(1L, frames * 1000L / rate)
+
+                  var rec: AudioRecord? = try {
+                      val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                      val r = AudioRecord(
+                          MediaRecorder.AudioSource.MIC, rate,
+                          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                          max(min, frames * 2 * 4)
+                      )
+                      if (r.state == AudioRecord.STATE_INITIALIZED) {
+                          r.startRecording()
+                          r
+                      } else {
+                          r.release()
+                          null
+                      }
+                  } catch (e: Exception) {
+                      Log.w(tag, "Микрофон недоступен", e)
+                      null
+                  }
+                  if (rec == null) Log.w(tag, "Работаю без микрофона (только музыка)")
+
+                  val player = MusicPlayer(context, rate)
+                  music = player
+                  if (musicUris.isNotEmpty()) player.start(musicUris, shuffle)
+
+                  var duck = 1f
+
+                  while (running) {
+                      val ts = TimeUtils.getCurrentTimeMicro()
+
+                      // 1) микрофон (блокирующее чтение задаёт темп всего цикла)
+                      var got = 0
+                      val cur = rec
+                      if (cur != null) {
+                          while (got < frames && running) {
+                              val r = cur.read(micBuf, got, frames - got)
+                              if (r <= 0) {
+                                  Log.w(tag, "Ошибка чтения микрофона: $r")
+                                  try { cur.stop() } catch (_: Exception) {}
+                                  cur.release()
+                                  rec = null
+                                  break
+                              }
+                              got += r
+                          }
+                      } else {
+                          try { Thread.sleep(chunkMs) } catch (_: InterruptedException) {}
+                      }
+                      if (!running) break
+                      if (got < frames) java.util.Arrays.fill(micBuf, got, frames, 0.toShort())
+
+                      // 2) громкость микрофона (для PNGtuber и приглушения музыки)
+                      var sq = 0.0
+                      for (i in 0 until frames) {
+                          val v = micBuf[i].toDouble()
+                          sq += v * v
+                      }
+                      val level = (sqrt(sq / frames) / 32768.0).toFloat()
+                      Live.micLevel = level
+
+                      val targetDuck = if (Live.duckEnabled && level > 0.03f) 0.45f else 1f
+                      duck += (targetDuck - duck) * (if (targetDuck < duck) 0.5f else 0.08f)
+
+                      // 3) музыка
+                      player.read(musBuf, frames)
+
+                      // 4) микс
+                      val mv = if (Live.micMuted) 0f else Live.micVolume
+                      val sv = Live.musicVolume * duck
+                      val bytes = ByteArray(frames * channels * 2)
+                      var bi = 0
+                      for (i in 0 until frames) {
+                          val m = micBuf[i] * mv
+                          val ml = musBuf[2 * i] * sv
+                          val mr = musBuf[2 * i + 1] * sv
+                          if (channels == 2) {
+                              bi = put(bytes, bi, ml + m)
+                              bi = put(bytes, bi, mr + m)
+                          } else {
+                              bi = put(bytes, bi, (ml + mr) * 0.5f + m)
+                          }
+                      }
+                      out.inputPCMData(Frame(bytes, 0, bytes.size, ts))
+                  }
+
+                  try { rec?.stop() } catch (_: Exception) {}
+                  rec?.release()
+              }
+
+              private fun put(b: ByteArray, i: Int, v: Float): Int {
+                  val s = when {
+                      v > 32767f -> 32767
+                      v < -32768f -> -32768
+                      else -> v.toInt()
+                  }
+                  b[i] = (s and 0xFF).toByte()
+                  b[i + 1] = ((s shr 8) and 0xFF).toByte()
+                  return i + 2
+              }
+          }
+          LITE_EOF
+          mkdir -p 'app/src/main/java/com/litestream'
+          cat > 'app/src/main/java/com/litestream/MusicPlayer.kt' <<'LITE_EOF'
+          package com.litestream
+
+          import android.content.Context
+          import android.media.MediaCodec
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.net.Uri
+          import android.util.Log
+          import java.nio.ByteOrder
+          import kotlin.math.floor
+          import kotlin.math.min
+
+          /**
+           * Декодирует список аудиофайлов (mp3/aac/ogg/...) аппаратным декодером в PCM 16 бит стерео
+           * на частоте [targetRate] и отдаёт его микшеру через кольцевой буфер.
+           * Никакого динамика и микрофона: звук идёт прямо в энкодер.
+           */
+          class MusicPlayer(private val context: Context, private val targetRate: Int) {
+
+              private val tag = "MusicPlayer"
+              private val cap = targetRate * 2 * 2          // 2 секунды стерео, в short
+              private val ring = ShortArray(cap)
+              private var rp = 0
+              private var wp = 0
+              private var count = 0
+              private val lock = Any()
+
+              @Volatile private var running = false
+              private var thread: Thread? = null
+              private var uris: List<Uri> = emptyList()
+              private var shuffle = false
+
+              fun start(uris: List<Uri>, shuffle: Boolean) {
+                  stop()
+                  if (uris.isEmpty()) return
+                  this.uris = uris
+                  this.shuffle = shuffle
+                  running = true
+                  thread = Thread({ loop() }, "music-decoder").also { it.start() }
+              }
+
+              fun stop() {
+                  running = false
+                  thread?.interrupt()
+                  try { thread?.join(500) } catch (_: InterruptedException) {}
+                  thread = null
+                  clearRing()
+              }
+
+              /** Записывает в [out] ровно frames*2 short (стерео). Если данных нет или пауза: тишина. */
+              fun read(out: ShortArray, frames: Int) {
+                  val need = frames * 2
+                  if (Live.musicPaused) {
+                      java.util.Arrays.fill(out, 0, need, 0.toShort())
+                      return
+                  }
+                  synchronized(lock) {
+                      val n = min(count, need)
+                      for (i in 0 until n) {
+                          out[i] = ring[rp]
+                          rp = (rp + 1) % cap
+                      }
+                      count -= n
+                      if (n < need) java.util.Arrays.fill(out, n, need, 0.toShort())
+                  }
+              }
+
+              private fun clearRing() {
+                  synchronized(lock) { rp = 0; wp = 0; count = 0 }
+              }
+
+              private fun nap(ms: Long) {
+                  try { Thread.sleep(ms) } catch (_: InterruptedException) {}
+              }
+
+              private fun loop() {
+                  val order = uris.indices.toMutableList()
+                  if (shuffle) order.shuffle()
+                  var idx = 0
+                  while (running) {
+                      if (idx >= order.size) {
+                          idx = 0
+                          if (shuffle) order.shuffle()
+                      }
+                      val uri = uris[order[idx++]]
+                      try {
+                          decodeTrack(uri)
+                      } catch (e: Exception) {
+                          Log.w(tag, "Не удалось проиграть $uri", e)
+                          nap(300) // не крутиться впустую, если все файлы битые
+                      }
+                  }
+              }
+
+              private fun push(data: ShortArray, len: Int) {
+                  var off = 0
+                  while (off < len && running) {
+                      if (Live.skipRequested) return
+                      var wrote = 0
+                      synchronized(lock) {
+                          val n = min(cap - count, len - off)
+                          for (i in 0 until n) {
+                              ring[wp] = data[off + i]
+                              wp = (wp + 1) % cap
+                          }
+                          count += n
+                          wrote = n
+                      }
+                      off += wrote
+                      if (wrote == 0) nap(8)
+                  }
+              }
+
+              private fun decodeTrack(uri: Uri) {
+                  val ex = MediaExtractor()
+                  var codec: MediaCodec? = null
+                  try {
+                      ex.setDataSource(context, uri, null)
+                      var track = -1
+                      var fmt: MediaFormat? = null
+                      for (i in 0 until ex.trackCount) {
+                          val f = ex.getTrackFormat(i)
+                          val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                          if (mime.startsWith("audio/")) { track = i; fmt = f; break }
+                      }
+                      if (track < 0 || fmt == null) return
+                      ex.selectTrack(track)
+                      val mime = fmt.getString(MediaFormat.KEY_MIME)!!
+                      codec = MediaCodec.createDecoderByType(mime)
+                      codec.configure(fmt, null, null, 0)
+                      codec.start()
+
+                      var srcRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                      var srcCh = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                      val info = MediaCodec.BufferInfo()
+                      val res = Resampler(targetRate)
+                      var inputDone = false
+                      var outputDone = false
+
+                      while (running && !outputDone) {
+                          if (Live.skipRequested) {
+                              Live.skipRequested = false
+                              clearRing()
+                              break
+                          }
+                          if (!inputDone) {
+                              val ii = codec.dequeueInputBuffer(10_000)
+                              if (ii >= 0) {
+                                  val buf = codec.getInputBuffer(ii)!!
+                                  val n = ex.readSampleData(buf, 0)
+                                  if (n < 0) {
+                                      codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                      inputDone = true
+                                  } else {
+                                      codec.queueInputBuffer(ii, 0, n, ex.sampleTime, 0)
+                                      ex.advance()
+                                  }
+                              }
+                          }
+                          val oi = codec.dequeueOutputBuffer(info, 10_000)
+                          if (oi >= 0) {
+                              if (info.size > 0) {
+                                  val ob = codec.getOutputBuffer(oi)!!
+                                  ob.position(info.offset)
+                                  ob.limit(info.offset + info.size)
+                                  val sb = ob.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                  val shorts = ShortArray(sb.remaining())
+                                  sb.get(shorts)
+                                  val produced = res.process(shorts, srcCh, srcRate)
+                                  push(res.out, produced)
+                              }
+                              codec.releaseOutputBuffer(oi, false)
+                              if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                          } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              val nf = codec.outputFormat
+                              srcRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                              srcCh = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                          }
+                      }
+                  } finally {
+                      try { codec?.stop() } catch (_: Exception) {}
+                      try { codec?.release() } catch (_: Exception) {}
+                      try { ex.release() } catch (_: Exception) {}
+                  }
+              }
+
+              /** Потоковый ресемплер (линейная интерполяция) + приведение к стерео. */
+              private class Resampler(private val dstRate: Int) {
+                  var out = ShortArray(16384)
+                  private var pos = 0.0
+                  private var prevL = 0f
+                  private var prevR = 0f
+
+                  /** Возвращает число short в [out] (стерео, чередование L R). */
+                  fun process(src: ShortArray, ch: Int, srcRate: Int): Int {
+                      val n = src.size / ch
+                      if (n == 0) return 0
+
+                      if (srcRate == dstRate) {
+                          if (out.size < n * 2) out = ShortArray(n * 2)
+                          var o = 0
+                          for (i in 0 until n) {
+                              val l = src[i * ch]
+                              val r = if (ch > 1) src[i * ch + 1] else l
+                              out[o++] = l
+                              out[o++] = r
+                          }
+                          return o
+                      }
+
+                      val ratio = srcRate.toDouble() / dstRate
+                      val maxOut = ((n / ratio).toInt() + 4) * 2
+                      if (out.size < maxOut) out = ShortArray(maxOut)
+                      var o = 0
+                      while (pos < n - 1) {
+                          val i = floor(pos).toInt()
+                          val f = (pos - i).toFloat()
+                          val l0 = if (i < 0) prevL else src[i * ch].toFloat()
+                          val r0 = if (i < 0) prevR else src[i * ch + (if (ch > 1) 1 else 0)].toFloat()
+                          val l1 = src[(i + 1) * ch].toFloat()
+                          val r1 = src[(i + 1) * ch + (if (ch > 1) 1 else 0)].toFloat()
+                          out[o++] = (l0 + (l1 - l0) * f).toInt().toShort()
+                          out[o++] = (r0 + (r1 - r0) * f).toInt().toShort()
+                          pos += ratio
+                      }
+                      pos -= n
+                      prevL = src[(n - 1) * ch].toFloat()
+                      prevR = src[(n - 1) * ch + (if (ch > 1) 1 else 0)].toFloat()
+                      return o
+                  }
+              }
+          }
+          LITE_EOF
+          mkdir -p 'app/src/main/java/com/litestream'
+          cat > 'app/src/main/java/com/litestream/PngTuberOverlay.kt' <<'LITE_EOF'
+          package com.litestream
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.PixelFormat
+          import android.graphics.RectF
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.widget.ImageView
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.pow
+          import kotlin.math.sin
+
+          /**
+           * PNGtuber: плавающая картинка поверх всех приложений.
+           * Раз она лежит на экране, MediaProjection сам захватывает её в стрим.
+           * Картинка меняется, когда микрофон слышит голос. Перетаскивается пальцем.
+           */
+          class PngTuberOverlay(private val ctx: Context, private val prefs: Prefs) {
+
+              private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val handler = Handler(Looper.getMainLooper())
+              private var view: ImageView? = null
+              private var lp: WindowManager.LayoutParams? = null
+
+              private lateinit var idle: Bitmap
+              private lateinit var talk: Bitmap
+
+              private var speaking = false
+              private var lastLoud = 0L
+              private var noise = 0.004f
+              private var smooth = 0f
+              private var sizePx = 0
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      update()
+                      handler.postDelayed(this, 50)
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              fun show() {
+                  if (view != null) return
+                  idle = load(prefs.pngIdle) ?: defaultFace(false)
+                  talk = load(prefs.pngTalk) ?: defaultFace(true)
+                  sizePx = (prefs.pngSize * ctx.resources.displayMetrics.density).toInt()
+
+                  val iv = ImageView(ctx)
+                  iv.scaleType = ImageView.ScaleType.FIT_CENTER
+                  iv.setImageBitmap(idle)
+
+                  val type = if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  else WindowManager.LayoutParams.TYPE_PHONE
+
+                  val params = WindowManager.LayoutParams(
+                      sizePx, sizePx, type,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  params.gravity = Gravity.TOP or Gravity.START
+                  params.x = prefs.pngX
+                  params.y = prefs.pngY
+
+                  var downX = 0f
+                  var downY = 0f
+                  var startX = 0
+                  var startY = 0
+                  iv.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX; downY = e.rawY
+                              startX = params.x; startY = params.y
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              params.x = startX + (e.rawX - downX).toInt()
+                              params.y = startY + (e.rawY - downY).toInt()
+                              try { wm.updateViewLayout(iv, params) } catch (_: Exception) {}
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              prefs.pngX = params.x
+                              prefs.pngY = params.y
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+
+                  wm.addView(iv, params)
+                  view = iv
+                  lp = params
+                  handler.post(tick)
+              }
+
+              fun hide() {
+                  handler.removeCallbacks(tick)
+                  view?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+                  view = null
+              }
+
+              private fun threshold(): Float {
+                  val s = prefs.pngSens.coerceIn(0, 100) / 100f
+                  return 0.1f * (1f - s).pow(2) + 0.003f
+              }
+
+              private fun update() {
+                  val iv = view ?: return
+                  val raw = Live.micLevel
+                  smooth = smooth * 0.5f + raw * 0.5f
+                  // «пол шума»: быстро опускается, медленно поднимается, чтобы фон не включал рот
+                  noise = if (raw < noise) raw else noise + (raw - noise) * 0.002f
+                  val thr = max(threshold(), noise * 3f)
+                  val now = SystemClock.uptimeMillis()
+                  if (smooth > thr) lastLoud = now
+                  val sp = now - lastLoud < 180
+                  if (sp != speaking) {
+                      speaking = sp
+                      iv.setImageBitmap(if (sp) talk else idle)
+                  }
+                  iv.translationY = if (sp) -abs(sin(now / 90.0)).toFloat() * sizePx * 0.05f else 0f
+              }
+
+              private fun load(uriStr: String): Bitmap? {
+                  if (uriStr.isBlank()) return null
+                  return try {
+                      val uri = Uri.parse(uriStr)
+                      val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                      ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                      var sample = 1
+                      while (opts.outWidth / sample > 600 || opts.outHeight / sample > 600) sample *= 2
+                      val o2 = BitmapFactory.Options().apply { inSampleSize = sample }
+                      ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o2) }
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              /** Картинки по умолчанию, пока ты не выбрал свои. */
+              private fun defaultFace(talking: Boolean): Bitmap {
+                  val b = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(b)
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  p.color = 0xFFFFD27F.toInt()
+                  c.drawCircle(128f, 128f, 120f, p)
+                  p.color = 0xFF3A2A1A.toInt()
+                  c.drawCircle(88f, 100f, 12f, p)
+                  c.drawCircle(168f, 100f, 12f, p)
+                  if (talking) {
+                      p.color = 0xFF7A1F1F.toInt()
+                      c.drawOval(RectF(96f, 150f, 160f, 215f), p)
+                  } else {
+                      p.style = Paint.Style.STROKE
+                      p.strokeWidth = 8f
+                      p.strokeCap = Paint.Cap.ROUND
+                      c.drawLine(98f, 180f, 158f, 180f, p)
+                  }
+                  return b
+              }
+          }
+          LITE_EOF
+          mkdir -p 'app/src/main/java/com/litestream'
+          cat > 'app/src/main/java/com/litestream/Prefs.kt' <<'LITE_EOF'
+          package com.litestream
+
+          import android.content.Context
+          import android.content.SharedPreferences
+
+          /** Простые сохранённые настройки. */
+          class Prefs(ctx: Context) {
+              private val sp: SharedPreferences = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+
+              private fun str(k: String, d: String): String = sp.getString(k, d) ?: d
+
+              private fun put(k: String, v: Any) {
+                  val e = sp.edit()
+                  when (v) {
+                      is String -> e.putString(k, v)
+                      is Int -> e.putInt(k, v)
+                      is Boolean -> e.putBoolean(k, v)
+                      is Float -> e.putFloat(k, v)
+                  }
+                  e.apply()
+              }
+
+              var url: String
+                  get() = str("url", "rtmp://live.twitch.tv/app")
+                  set(v) = put("url", v)
+
+              var key: String
+                  get() = str("key", "")
+                  set(v) = put("key", v)
+
+              var preset: Int
+                  get() = sp.getInt("preset", 1)
+                  set(v) = put("preset", v)
+
+              var landscape: Boolean
+                  get() = sp.getBoolean("landscape", true)
+                  set(v) = put("landscape", v)
+
+              var music: List<String>
+                  get() = str("music", "").split("\n").filter { it.isNotBlank() }
+                  set(v) = put("music", v.joinToString("\n"))
+
+              var shuffle: Boolean
+                  get() = sp.getBoolean("shuffle", true)
+                  set(v) = put("shuffle", v)
+
+              var musicVol: Int          // 0..100
+                  get() = sp.getInt("musicVol", 35)
+                  set(v) = put("musicVol", v)
+
+              var micVol: Int            // 0..200 (%)
+                  get() = sp.getInt("micVol", 100)
+                  set(v) = put("micVol", v)
+
+              var duck: Boolean
+                  get() = sp.getBoolean("duck", true)
+                  set(v) = put("duck", v)
+
+              var pngEnabled: Boolean
+                  get() = sp.getBoolean("pngEnabled", false)
+                  set(v) = put("pngEnabled", v)
+
+              var pngIdle: String
+                  get() = str("pngIdle", "")
+                  set(v) = put("pngIdle", v)
+
+              var pngTalk: String
+                  get() = str("pngTalk", "")
+                  set(v) = put("pngTalk", v)
+
+              var pngSize: Int           // dp
+                  get() = sp.getInt("pngSize", 160)
+                  set(v) = put("pngSize", v)
+
+              var pngSens: Int           // 0..100, больше = чувствительнее
+                  get() = sp.getInt("pngSens", 60)
+                  set(v) = put("pngSens", v)
+
+              var pngX: Int
+                  get() = sp.getInt("pngX", 40)
+                  set(v) = put("pngX", v)
+
+              var pngY: Int
+                  get() = sp.getInt("pngY", 40)
+                  set(v) = put("pngY", v)
+          }
+          LITE_EOF
+          mkdir -p 'app/src/main/java/com/litestream'
+          cat > 'app/src/main/java/com/litestream/StreamService.kt' <<'LITE_EOF'
+          package com.litestream
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.util.Log
+          import com.pedro.common.ConnectChecker
+          import com.pedro.encoder.input.sources.video.NoVideoSource
+          import com.pedro.encoder.input.sources.video.ScreenSource
+          import com.pedro.library.generic.GenericStream
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /**
+           * Фоновый сервис стрима: захват экрана (MediaProjection, нулевое копирование в аппаратный H.264),
+           * свой микшер звука (микрофон + музыка), RTMP-отправка, PNGtuber-оверлей.
+           */
+          class StreamService : Service(), ConnectChecker {
+
+              data class Preset(val name: String, val w: Int, val h: Int, val fps: Int, val kbps: Int)
+
+              companion object {
+                  const val ACTION_START = "com.litestream.START"
+                  const val ACTION_STOP = "com.litestream.STOP"
+                  const val ACTION_MUSIC = "com.litestream.MUSIC"
+                  const val ACTION_NEXT = "com.litestream.NEXT"
+                  private const val CHANNEL = "litestream"
+                  private const val NOTIF_ID = 1
+                  private const val TAG = "StreamService"
+                  private const val SAMPLE_RATE = 44100
+
+                  val PRESETS = listOf(
+                      Preset("480p • 30 fps • 1200 кбит/с (лёгкий)", 848, 480, 30, 1200),
+                      Preset("540p • 30 fps • 1800 кбит/с (рекомендую)", 960, 540, 30, 1800),
+                      Preset("720p • 30 fps • 2500 кбит/с", 1280, 720, 30, 2500),
+                      Preset("480p • 24 fps • 1000 кбит/с (самый лёгкий)", 848, 480, 24, 1000),
+                  )
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var prefs: Prefs
+
+              private var stream: GenericStream? = null
+              private var mixer: MixerAudioSource? = null
+              private var projection: MediaProjection? = null
+              private var overlay: PngTuberOverlay? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              private var targetBitrate = 0
+              private var curBitrate = 0
+              private var minBitrate = 0
+
+              override fun onCreate() {
+                  super.onCreate()
+                  prefs = Prefs(this)
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                      nm.createNotificationChannel(NotificationChannel(CHANNEL, "Стрим", NotificationManager.IMPORTANCE_LOW))
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_START -> startStreaming(intent)
+                      ACTION_MUSIC -> Live.musicPaused = !Live.musicPaused
+                      ACTION_NEXT -> Live.skipRequested = true
+                      ACTION_STOP -> stopAll()
+                      else -> if (stream == null) stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  cleanup()
+              }
+
+              // ---------------------------------------------------------------- запуск
+
+              private fun startStreaming(intent: Intent) {
+                  if (stream != null) return
+                  goForeground()
+                  Live.active = true
+                  Live.say("Готовлюсь…")
+                  try {
+                      val code = intent.getIntExtra("code", 0)
+                      @Suppress("DEPRECATION")
+                      val data: Intent = intent.getParcelableExtra<Intent>("data")
+                          ?: throw IllegalStateException("нет разрешения на захват экрана")
+                      val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      val mp = mpm.getMediaProjection(code, data)
+                          ?: throw IllegalStateException("не удалось получить MediaProjection")
+                      projection = mp
+
+                      Live.musicVolume = prefs.musicVol / 100f
+                      Live.micVolume = prefs.micVol / 100f
+                      Live.duckEnabled = prefs.duck
+                      Live.musicPaused = false
+                      Live.skipRequested = false
+
+                      val p = PRESETS[prefs.preset.coerceIn(0, PRESETS.lastIndex)]
+                      val landscape = prefs.landscape
+
+                      val mx = MixerAudioSource(applicationContext).apply {
+                          musicUris = prefs.music.map { Uri.parse(it) }
+                          shuffle = prefs.shuffle
+                      }
+                      mixer = mx
+
+                      val s = GenericStream(baseContext, this, NoVideoSource(), mx)
+                      // MediaProjection выдаёт кадры только при изменении экрана; форсируем постоянный fps
+                      s.getGlInterface().setForceRender(true, p.fps)
+
+                      val ok = s.prepareVideo(
+                          p.w, p.h, p.kbps * 1000,
+                          fps = p.fps, iFrameInterval = 2, rotation = if (landscape) 0 else 90
+                      ) && s.prepareAudio(SAMPLE_RATE, true, 128_000)
+                      if (!ok) throw IllegalStateException("телефон не поддерживает эти параметры видео/звука")
+
+                      s.changeVideoSource(ScreenSource(applicationContext, mp))
+                      s.getStreamClient().setReTries(10)
+                      stream = s
+
+                      targetBitrate = p.kbps * 1000
+                      curBitrate = targetBitrate
+                      minBitrate = max(300_000, targetBitrate / 4)
+
+                      val pm = getSystemService(POWER_SERVICE) as PowerManager
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LiteStream:stream").also { it.acquire() }
+
+                      val canDraw = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this)
+                      if (prefs.pngEnabled && canDraw) {
+                          overlay = PngTuberOverlay(this, prefs).also { it.show() }
+                      }
+
+                      Live.say("Подключаюсь…")
+                      s.startStream(prefs.url.trim().trimEnd('/') + "/" + prefs.key.trim())
+                      handler.postDelayed(adapt, 3000)
+                  } catch (e: Exception) {
+                      Log.e(TAG, "start failed", e)
+                      Live.say("Ошибка: ${e.message ?: e.javaClass.simpleName}")
+                      stopAll()
+                  }
+              }
+
+              // ---------------------------------------------------------------- адаптивный битрейт
+
+              private val adapt = object : Runnable {
+                  override fun run() {
+                      val s = stream ?: return
+                      if (s.isStreaming) {
+                          val last = curBitrate
+                          curBitrate = if (s.getStreamClient().hasCongestion()) {
+                              max(minBitrate, (curBitrate * 0.8).toInt())
+                          } else {
+                              min(targetBitrate, curBitrate + max(50_000, curBitrate / 12))
+                          }
+                          if (curBitrate != last) {
+                              try { s.setVideoBitrateOnFly(curBitrate) } catch (_: Exception) {}
+                          }
+                      }
+                      handler.postDelayed(this, 1500)
+                  }
+              }
+
+              // ---------------------------------------------------------------- ConnectChecker
+
+              override fun onConnectionStarted(url: String) {
+                  Live.say("Подключаюсь…")
+              }
+
+              override fun onConnectionSuccess() {
+                  Live.streaming = true
+                  Live.say("В эфире ✔")
+              }
+
+              override fun onConnectionFailed(reason: String) {
+                  handler.post {
+                      val s = stream ?: return@post
+                      if (s.getStreamClient().reTry(4000, reason)) {
+                          Live.streaming = false
+                          Live.say("Нет связи, переподключаюсь…")
+                      } else {
+                          Live.say("Ошибка соединения: $reason")
+                          stopAll()
+                      }
+                  }
+              }
+
+              override fun onDisconnect() {
+                  handler.post {
+                      if (stream != null) {
+                          Live.streaming = false
+                          Live.say("Отключено")
+                      }
+                  }
+              }
+
+              override fun onAuthError() {
+                  Live.say("Ошибка авторизации: проверь ключ трансляции")
+                  handler.post { stopAll() }
+              }
+
+              override fun onAuthSuccess() {}
+
+              override fun onNewBitrate(bitrate: Long) {
+                  Live.kbps = bitrate / 1000
+                  if (Live.streaming) Live.say("В эфире ✔  ${bitrate / 1000} кбит/с")
+              }
+
+              // ---------------------------------------------------------------- остановка
+
+              private fun cleanup() {
+                  handler.removeCallbacks(adapt)
+                  overlay?.hide()
+                  overlay = null
+                  stream?.let {
+                      try { if (it.isStreaming) it.stopStream() } catch (_: Exception) {}
+                      try { it.release() } catch (_: Exception) {}
+                  }
+                  stream = null
+                  try { mixer?.stop() } catch (_: Exception) {}
+                  mixer = null
+                  try { projection?.stop() } catch (_: Exception) {}
+                  projection = null
+                  wakeLock?.let { if (it.isHeld) it.release() }
+                  wakeLock = null
+                  Live.active = false
+                  Live.streaming = false
+                  Live.kbps = 0
+              }
+
+              private fun stopAll() {
+                  cleanup()
+                  if (!Live.status.startsWith("Ошибка")) Live.say("Остановлено")
+                  @Suppress("DEPRECATION")
+                  stopForeground(true)
+                  stopSelf()
+              }
+
+              // ---------------------------------------------------------------- уведомление
+
+              private fun goForeground() {
+                  val n = buildNotification()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      if (Build.VERSION.SDK_INT >= 30) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                      startForeground(NOTIF_ID, n, type)
+                  } else {
+                      startForeground(NOTIF_ID, n)
+                  }
+              }
+
+              private fun pi(action: String): PendingIntent {
+                  val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                      (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+                  return PendingIntent.getService(this, action.hashCode(), Intent(this, StreamService::class.java).setAction(action), flags)
+              }
+
+              @Suppress("DEPRECATION")
+              private fun buildNotification(): Notification {
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
+                  b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("LiteStream")
+                      .setContentText("Идёт стрим экрана")
+                      .setOngoing(true)
+                      .addAction(android.R.drawable.ic_media_pause, "Музыка ⏯", pi(ACTION_MUSIC))
+                      .addAction(android.R.drawable.ic_media_next, "След. трек", pi(ACTION_NEXT))
+                      .addAction(android.R.drawable.ic_delete, "Стоп", pi(ACTION_STOP))
+                  return b.build()
+              }
+          }
+          LITE_EOF
+          cat > 'build.gradle.kts' <<'LITE_EOF'
+          plugins {
+              id("com.android.application") version "8.11.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.2.21" apply false
+          }
+          LITE_EOF
+          cat > 'gradle.properties' <<'LITE_EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m
+          kotlin.code.style=official
+          LITE_EOF
+          cat > 'settings.gradle.kts' <<'LITE_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven("https://jitpack.io")
+              }
+          }
+          rootProject.name = "LiteStream"
+          include(":app")
+          LITE_EOF
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android SDK (уже есть на сервере, принимаем лицензии)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Сборка
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Переименовать APK
+        run: cp app/build/outputs/apk/release/app-release.apk LiteStream.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiteStream-apk
+          path: LiteStream.apk
+
+      - name: Опубликовать релиз (APK скачивается прямо с телефона)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LiteStream build ${{ github.run_number }}
+          files: LiteStream.apk
